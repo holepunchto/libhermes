@@ -118,6 +118,9 @@ struct js_env_s {
 
     js_unhandled_rejection_cb unhandled_rejection;
     void *unhandled_rejection_data;
+
+    js_stack_emptied_cb stack_emptied;
+    void *stack_emptied_data;
   } callbacks;
 
   jsi::Runtime &
@@ -465,9 +468,18 @@ js__error_from_exception(js_env_t *env, const jsi::JSIException &exception) {
   return js__create_error(env, type, NULL, js__string(env, message));
 }
 
+static inline void
+js__on_stack_emptied(js_env_t *env) {
+  if (env->callbacks.stack_emptied == NULL) return;
+
+  env->callbacks.stack_emptied(env, env->callbacks.stack_emptied_data);
+}
+
 static void
 js__run_microtasks(js_env_t *env) {
   if (env->terminated) return;
+
+  bool terminated = false;
 
   while (true) {
     std::optional<jsi::Value> error;
@@ -486,10 +498,15 @@ js__run_microtasks(js_env_t *env) {
 
     if (!error) break;
 
+    // Handling the exception of a terminated microtask resets the termination.
+    if (env->terminated) terminated = true;
+
     js__on_uncaught_exception(env, std::move(*error));
 
     if (env->exception) break;
   }
+
+  if (env->depth == 0 && !terminated) js__on_stack_emptied(env);
 }
 
 // Calls into the engine, which may run arbitrary JavaScript, translating any
@@ -510,7 +527,16 @@ js__call_into_javascript(js_env_t *env, F fn, bool always_checkpoint = false) {
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) {
+    // Handling the exception of a terminated call resets the termination.
+    bool terminated = env->terminated;
+
+    int err = js__propagate_exception(env);
+
+    if (env->depth == 0 && !terminated) js__on_stack_emptied(env);
+
+    return err;
+  }
 
   if (env->depth == 0 || always_checkpoint) js__run_microtasks(env);
 
@@ -735,6 +761,9 @@ js_create_env(uv_loop_t *loop, js_platform_t *platform, const js_env_options_t *
   env->callbacks.unhandled_rejection = NULL;
   env->callbacks.unhandled_rejection_data = NULL;
 
+  env->callbacks.stack_emptied = NULL;
+  env->callbacks.stack_emptied_data = NULL;
+
   env->scope = NULL;
 
   env->continuation_scope = NULL;
@@ -849,6 +878,14 @@ extern "C" int
 js_on_unhandled_rejection(js_env_t *env, js_unhandled_rejection_cb cb, void *data) {
   env->callbacks.unhandled_rejection = cb;
   env->callbacks.unhandled_rejection_data = data;
+
+  return 0;
+}
+
+extern "C" int
+js_on_stack_emptied(js_env_t *env, js_stack_emptied_cb cb, void *data) {
+  env->callbacks.stack_emptied = cb;
+  env->callbacks.stack_emptied_data = data;
 
   return 0;
 }
